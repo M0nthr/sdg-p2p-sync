@@ -52,7 +52,7 @@ def fetch_binance_sdg(trade_type):
     prices = []
     merchants = set()
     ads = []
-    top_price = None
+    anchor_price = None
     stop = False
 
     for page in range(1, 10):
@@ -85,12 +85,11 @@ def fetch_binance_sdg(trade_type):
                     nick = advertiser.get("nickName", "")
                     if p <= 0 or surplus < 5:
                         continue
-                    if top_price is None:
-                        top_price = p
-                    # Follow the dynamic wave: stop if price drops/rises by > 8% from top competitive market price
-                    if abs(p - top_price) / top_price > 0.08:
-                        stop = True
-                        break
+                    # Only enforce wave cutoff after page 1 using the median of page 1 as anchor
+                    if page >= 2 and anchor_price is not None:
+                        if abs(p - anchor_price) / anchor_price > 0.12:
+                            stop = True
+                            break
 
                     prices.append(p)
                     if nick:
@@ -132,6 +131,9 @@ def fetch_binance_sdg(trade_type):
                             "maxAmount": max_amount,
                             "payMethods": pay_methods
                         })
+                if page == 1 and prices:
+                    s_p = sorted(prices)
+                    anchor_price = s_p[len(s_p) // 2]
         except Exception as e:
             print(f"[-] Error fetching Binance {trade_type} page {page}: {e}")
             break
