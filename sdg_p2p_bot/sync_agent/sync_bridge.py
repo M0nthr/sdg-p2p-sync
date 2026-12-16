@@ -26,7 +26,10 @@ BINANCE_HEADERS = {
     "clienttype": "web"
 }
 
-TOP_CURRENCIES = ["SAR", "AED", "QAR", "KWD", "OMR", "BHD", "EGP", "EUR", "GBP", "TRY"]
+TOP_CURRENCIES = [
+    "SAR", "AED", "QAR", "KWD", "OMR", "BHD", "EGP", "EUR", "GBP", "TRY",
+    "LYD", "ETB", "JOD", "MAD", "CHF", "CNY", "RUB", "JPY", "KRW", "CAD", "AUD"
+]
 
 def filter_outliers(prices):
     if not prices or len(prices) < 3:
@@ -179,6 +182,23 @@ def fetch_fiat_rates():
                         fiat_rates[cur] = p
         except Exception:
             pass
+
+    # Fallback to global USD spot FX rates for currencies not active on Binance P2P (e.g., CNY, JPY, KRW, RUB, CHF, ETB)
+    missing = [c for c in TOP_CURRENCIES if c not in fiat_rates]
+    if missing:
+        try:
+            fx_req = urllib.request.Request("https://open.er-api.com/v6/latest/USD", headers={"User-Agent": "Mozilla/5.0"}, method="GET")
+            with urllib.request.urlopen(fx_req, timeout=8) as res:
+                if res.status == 200:
+                    fx_data = json.loads(res.read().decode("utf-8"))
+                    rates_map = fx_data.get("rates", {})
+                    for cur in missing:
+                        val = float(rates_map.get(cur, 0))
+                        if val > 0:
+                            fiat_rates[cur] = val
+        except Exception as e:
+            print(f"[-] Error fetching fallback FX rates: {e}")
+
     return fiat_rates
 
 def sync_to_cloudflare(payload):
