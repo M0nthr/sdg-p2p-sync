@@ -4,6 +4,8 @@ Runs in GitHub Actions (or locally) to bypass datacenter IP restrictions
 and sync 100% genuine Binance P2P rates directly into Cloudflare Worker KV.
 """
 
+import os
+import time
 import json
 import urllib.request
 import urllib.error
@@ -14,8 +16,10 @@ import sys
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-WORKER_SYNC_URL = "https://sdg-p2p-bot.mondon909.workers.dev/api/sync"
-SYNC_SECRET = "p2p_sdg_bridge_secure_key_2026"
+WORKER_SYNC_URL = os.environ.get("WORKER_SYNC_URL", "https://sdg-p2p-bot.mondon909.workers.dev/api/sync")
+SYNC_SECRET = os.environ.get("SYNC_SECRET", "p2p_sdg_bridge_secure_key_2026")
+SLOW_CACHE_FILE = os.environ.get("SYNC_CACHE_FILE", ".sync_slow_cache.json")
+SLOW_REFRESH_SECONDS = 20 * 60  # Fetch slow sources (alsoug + fiat_rates) every 20 min instead of 5 min
 
 BINANCE_HEADERS = {
     "Content-Type": "application/json",
@@ -225,6 +229,22 @@ def sync_to_cloudflare(payload):
         print(f"[FAIL] Error posting to Cloudflare: {e}")
     return False
 
+def load_slow_cache():
+    try:
+        if os.path.exists(SLOW_CACHE_FILE):
+            with open(SLOW_CACHE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {"ts": 0, "alsoug_usd": 0.0, "fiat_rates": {}}
+
+def save_slow_cache(alsoug_usd, fiat_rates):
+    try:
+        with open(SLOW_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"ts": time.time(), "alsoug_usd": alsoug_usd, "fiat_rates": fiat_rates}, f)
+    except Exception:
+        pass
+
 def main():
     print("=" * 60)
     print("🚀 Starting Binance P2P Sync to Cloudflare Worker...")
@@ -232,8 +252,16 @@ def main():
 
     buy_prices, buy_merchants, buy_ads = fetch_binance_sdg("BUY")
     sell_prices, sell_merchants, sell_ads = fetch_binance_sdg("SELL")
-    alsoug_rate = fetch_alsoug()
-    fiat_rates = fetch_fiat_rates()
+
+    slow_cache = load_slow_cache()
+    if time.time() - slow_cache.get("ts", 0) >= SLOW_REFRESH_SECONDS or not slow_cache.get("fiat_rates"):
+        alsoug_rate = fetch_alsoug() or float(slow_cache.get("alsoug_usd", 0.0))
+        fiat_rates = fetch_fiat_rates() or slow_cache.get("fiat_rates", {})
+        save_slow_cache(alsoug_rate, fiat_rates)
+    else:
+        alsoug_rate = float(slow_cache.get("alsoug_usd", 0.0))
+        fiat_rates = slow_cache.get("fiat_rates", {})
+        print("[*] Reusing cached slow sources (alsoug & fiat_rates).")
 
     all_merchants = buy_merchants.union(sell_merchants)
     all_ads = buy_ads + sell_ads
@@ -273,9 +301,9 @@ def main():
         "fiat_rates": fiat_rates,
         "ads": all_ads,
         "benchmarks": {
-            "7d": 10100,
-            "30d": 8050,
-            "1y": 3750
+            "d7": 10100,
+            "d30": 8050,
+            "y1": 3750
         }
     }
 
