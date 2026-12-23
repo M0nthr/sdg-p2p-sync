@@ -11,6 +11,7 @@ import urllib.request
 import urllib.error
 import re
 import sys
+import math
 
 # Ensure UTF-8 stdout on Windows and CI runners
 if hasattr(sys.stdout, 'reconfigure'):
@@ -35,24 +36,73 @@ TOP_CURRENCIES = [
     "LYD", "ETB", "JOD", "MAD", "CHF", "CNY", "RUB", "JPY", "KRW", "CAD", "AUD"
 ]
 
+def clean_tukey_mad(items, get_price):
+    if not items or len(items) < 4:
+        return list(items or [])
+    s = sorted(items, key=get_price)
+    n = len(s)
+    p = lambda i: get_price(s[i])
+    med = p(n // 2) if n % 2 != 0 else (p(n // 2 - 1) + p(n // 2)) / 2.0
+    q1 = p(int(n * 0.25))
+    q3 = p(int(n * 0.75))
+    iqr = max(q3 - q1, med * 0.01)
+    diffs = sorted(abs(get_price(x) - med) for x in s)
+    mad = max(diffs[n // 2], med * 0.005)
+    low_fence = min(q1 - 1.5 * iqr, med - 3.0 * 1.4826 * mad)
+    high_fence = max(q3 + 1.5 * iqr, med + 3.0 * 1.4826 * mad)
+    cleaned = [x for x in s if low_fence <= get_price(x) <= high_fence]
+    return cleaned if len(cleaned) >= 3 else s
+
+def compute_smart_order_book_stats(ads_list, trade_type):
+    tt = trade_type.upper()
+    items = [a for a in (ads_list or []) if a.get("price", 0) > 0 and a.get("surplus", 0) >= 15]
+    if not items:
+        return None
+
+    reliable = [
+        a for a in items
+        if not ((a.get("monthOrders") or 0) > 5 and a.get("finishRate") is not None and a["finishRate"] < 0.80)
+    ]
+    if len(reliable) >= 6:
+        items = reliable
+
+    active = [
+        a for a in items
+        if a.get("activeTimeInSecond") is None or a["activeTimeInSecond"] <= 21600
+    ]
+    range_pool = clean_tukey_mad(active if len(active) >= 6 else items, lambda a: a["price"])
+
+    ordered = sorted(range_pool, key=lambda a: a["price"], reverse=(tt == "SELL"))
+    head = sorted(a["price"] for a in ordered[:min(5, len(ordered))])
+    h_mid = len(head) // 2
+    best_anchor = head[h_mid] if len(head) % 2 == 1 else (head[h_mid - 1] + head[h_mid]) / 2.0
+    anchored = [a for a in ordered if abs(a["price"] - best_anchor) / best_anchor <= 0.008]
+    pricing_pool = (anchored if len(anchored) >= 3 else ordered)[:15]
+    full_min = round(min(a["price"] for a in range_pool))
+    full_max = round(max(a["price"] for a in range_pool))
+    market_min = round(pricing_pool[0]["price"]) if tt == "BUY" and pricing_pool else full_min
+    market_max = round(pricing_pool[0]["price"]) if tt == "SELL" and pricing_pool else full_max
+
+    w_sum = 0.0
+    w_total = 0.0
+    for r, a in enumerate(pricing_pool):
+        depth_w = math.exp(-0.18 * r)
+        vol_w = math.sqrt(min(a.get("surplus") or 20, 5000))
+        rate_w = (max(0.5, a["finishRate"]) ** 2) if a.get("finishRate") is not None else 0.85
+        ord_w = math.log10((a.get("monthOrders") or 5) + 10)
+        sec = a["activeTimeInSecond"] if a.get("activeTimeInSecond") is not None else 600
+        recency_w = math.exp(-sec / 1800.0)
+        w = depth_w * vol_w * rate_w * ord_w * (0.25 + 0.75 * recency_w)
+        w_sum += a["price"] * w
+        w_total += w
+
+    avg_val = round(w_sum / w_total) if w_total > 0 else round(ordered[0]["price"])
+    return {"avg": avg_val, "min": market_min, "max": market_max}
+
 def filter_outliers(prices):
     if not prices or len(prices) < 3:
         return prices
-    sorted_p = sorted(prices)
-    n = len(sorted_p)
-    mid = n // 2
-    med = sorted_p[mid] if n % 2 != 0 else (sorted_p[mid - 1] + sorted_p[mid]) / 2.0
-    
-    diffs = sorted([abs(p - med) for p in sorted_p])
-    mad = diffs[mid] if n % 2 != 0 else (diffs[mid - 1] + diffs[mid]) / 2.0
-    
-    if mad == 0:
-        band = 0.05 * med
-    else:
-        band = 2.5 * (mad if mad > 50 else 100)
-        
-    filtered = [p for p in sorted_p if abs(p - med) <= band]
-    return filtered if filtered else sorted_p
+    return clean_tukey_mad(prices, lambda p: p)
 
 def fetch_binance_sdg(trade_type):
     url = "https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search"
@@ -267,20 +317,28 @@ def main():
     all_ads = buy_ads + sell_ads
 
     if buy_prices and sell_prices:
-        buy_avg = sum(buy_prices) / len(buy_prices)
-        sell_avg = sum(sell_prices) / len(sell_prices)
-        b_avg = round(buy_avg)
-        s_avg = round(sell_avg)
-        g_avg = round((buy_avg + sell_avg) / 2)
+        ob_buy = compute_smart_order_book_stats(buy_ads, "BUY")
+        ob_sell = compute_smart_order_book_stats(sell_ads, "SELL")
+        if ob_buy and ob_sell:
+            b_avg = ob_buy["avg"]
+            s_avg = ob_sell["avg"]
+            b_min, b_max = ob_buy["min"], ob_buy["max"]
+            s_min, s_max = ob_sell["min"], ob_sell["max"]
+        else:
+            b_avg = round(sum(buy_prices) / len(buy_prices))
+            s_avg = round(sum(sell_prices) / len(sell_prices))
+            b_min, b_max = round(min(buy_prices)), round(max(buy_prices))
+            s_min, s_max = round(min(sell_prices)), round(max(sell_prices))
+        g_avg = round((b_avg + s_avg) / 2)
         
         sdg_data = {
             "avg": g_avg,
             "buy_avg": b_avg,
-            "buy_max": round(max(buy_prices)),
-            "buy_min": round(min(buy_prices)),
+            "buy_max": b_max,
+            "buy_min": b_min,
             "sell_avg": s_avg,
-            "sell_max": round(max(sell_prices)),
-            "sell_min": round(min(sell_prices)),
+            "sell_max": s_max,
+            "sell_min": s_min,
             "traders_count": len(all_merchants) if all_merchants else (len(buy_prices) + len(sell_prices))
         }
         print(f"\n📊 Calculated Real-Time Binance P2P Rates:")
@@ -301,8 +359,8 @@ def main():
         "fiat_rates": fiat_rates,
         "ads": all_ads,
         "benchmarks": {
-            "d7": 10100,
-            "d30": 8050,
+            "d7": 12800,
+            "d30": 11700,
             "y1": 3750
         }
     }
