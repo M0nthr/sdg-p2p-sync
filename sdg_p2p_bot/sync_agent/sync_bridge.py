@@ -140,7 +140,7 @@ def fetch_binance_sdg(trade_type):
                     p = float(adv.get("price", 0))
                     surplus = float(adv.get("surplusAmount", 0))
                     nick = advertiser.get("nickName", "")
-                    if p <= 0 or surplus < 5:
+                    if p <= 0 or surplus <= 0:
                         continue
                     # Only enforce wave cutoff after page 1 using the median of page 1 as anchor
                     if page >= 2 and anchor_price is not None:
