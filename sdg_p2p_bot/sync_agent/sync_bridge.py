@@ -9,9 +9,11 @@ import time
 import json
 import urllib.request
 import urllib.error
+import urllib.parse
 import re
 import sys
 import math
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Ensure UTF-8 stdout on Windows and CI runners
 if hasattr(sys.stdout, 'reconfigure'):
@@ -21,6 +23,7 @@ WORKER_SYNC_URL = os.environ.get("WORKER_SYNC_URL", "https://sdg-p2p-bot.mondon9
 SYNC_SECRET = os.environ.get("SYNC_SECRET", "p2p_sdg_bridge_secure_key_2026")
 SLOW_CACHE_FILE = os.environ.get("SYNC_CACHE_FILE", ".sync_slow_cache.json")
 SLOW_REFRESH_SECONDS = 20 * 60  # Fetch slow sources (alsoug + fiat_rates) every 20 min instead of 5 min
+PROFILE_CACHE_TTL_SECONDS = 30 * 60  # Refresh merchant totalOrders & avg release/pay time every 30 min
 
 BINANCE_HEADERS = {
     "Content-Type": "application/json",
@@ -279,6 +282,92 @@ def sync_to_cloudflare(payload):
         print(f"[FAIL] Error posting to Cloudflare: {e}")
     return False
 
+def fetch_merchant_profile(user_no):
+    url = f"https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/user/profile-and-ads-list?userNo={urllib.parse.quote(str(user_no))}" if hasattr(urllib, "parse") else f"https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/user/profile-and-ads-list?userNo={user_no}"
+    headers = {
+        "User-Agent": BINANCE_HEADERS["User-Agent"],
+        "Accept": "*/*",
+        "clienttype": "web"
+    }
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as res:
+            if res.status != 200:
+                return None
+            data = json.loads(res.read().decode("utf-8"))
+            ud = data.get("data", {}).get("userDetailVo", {}) or {}
+            stats = ud.get("userStatsRet") or {}
+            total_raw = stats.get("completedOrderNum")
+            if total_raw is None:
+                total_raw = ud.get("orderCount")
+            total_orders = int(total_raw) if total_raw is not None and str(total_raw).strip() != "" else None
+            rel_raw = stats.get("avgReleaseTimeOfLatest30day")
+            pay_raw = stats.get("avgPayTimeOfLatest30day")
+            fin_raw = stats.get("finishRateLatest30day")
+            if fin_raw is None:
+                fin_raw = ud.get("monthFinishRate")
+            avg_release = round(float(rel_raw), 2) if rel_raw is not None and float(rel_raw) > 0 else None
+            avg_pay = round(float(pay_raw), 2) if pay_raw is not None and float(pay_raw) > 0 else None
+            finish_rate = float(fin_raw) if fin_raw is not None and str(fin_raw).strip() != "" else None
+            return {
+                "totalOrders": total_orders,
+                "avgReleaseTime": avg_release,
+                "avgPayTime": avg_pay,
+                "finishRate": finish_rate,
+                "ts": time.time()
+            }
+    except Exception:
+        return None
+
+def enrich_ads_with_profiles(ads_list, cached_profiles):
+    profiles = dict(cached_profiles or {})
+    now = time.time()
+    unique_users = []
+    seen = set()
+    for ad in ads_list:
+        u = ad.get("userNo")
+        if u and u not in seen:
+            seen.add(u)
+            unique_users.append(u)
+
+    to_fetch = [
+        u for u in unique_users
+        if u not in profiles or (now - float(profiles[u].get("ts", 0))) >= PROFILE_CACHE_TTL_SECONDS
+    ]
+    if to_fetch:
+        to_fetch = to_fetch[:90]
+        fetched_count = 0
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            future_map = {pool.submit(fetch_merchant_profile, u): u for u in to_fetch}
+            for fut in as_completed(future_map):
+                u = future_map[fut]
+                try:
+                    prof = fut.result()
+                    if prof:
+                        profiles[u] = prof
+                        fetched_count += 1
+                except Exception:
+                    pass
+        print(f"[+] Enriched {fetched_count}/{len(to_fetch)} merchant profiles (total orders & avg execution times).")
+
+    for ad in ads_list:
+        u = ad.get("userNo")
+        prof = profiles.get(u) if u else None
+        if prof:
+            if prof.get("totalOrders") is not None:
+                ad["totalOrders"] = prof["totalOrders"]
+            if prof.get("avgReleaseTime") is not None:
+                ad["avgReleaseTime"] = prof["avgReleaseTime"]
+            if prof.get("avgPayTime") is not None:
+                ad["avgPayTime"] = prof["avgPayTime"]
+            if prof.get("finishRate") is not None:
+                ad["finishRate"] = prof["finishRate"]
+
+    # Prune stale profiles older than 7 days
+    cutoff = now - 7 * 86400
+    pruned = {u: p for u, p in profiles.items() if float(p.get("ts", 0)) >= cutoff}
+    return pruned
+
 def load_slow_cache():
     try:
         if os.path.exists(SLOW_CACHE_FILE):
@@ -286,12 +375,17 @@ def load_slow_cache():
                 return json.load(f)
     except Exception:
         pass
-    return {"ts": 0, "alsoug_usd": 0.0, "fiat_rates": {}}
+    return {"ts": 0, "alsoug_usd": 0.0, "fiat_rates": {}, "merchant_profiles": {}}
 
-def save_slow_cache(alsoug_usd, fiat_rates):
+def save_slow_cache(alsoug_usd, fiat_rates, merchant_profiles=None):
     try:
         with open(SLOW_CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump({"ts": time.time(), "alsoug_usd": alsoug_usd, "fiat_rates": fiat_rates}, f)
+            json.dump({
+                "ts": time.time(),
+                "alsoug_usd": alsoug_usd,
+                "fiat_rates": fiat_rates,
+                "merchant_profiles": merchant_profiles or {}
+            }, f)
     except Exception:
         pass
 
@@ -304,17 +398,25 @@ def main():
     sell_prices, sell_merchants, sell_ads = fetch_binance_sdg("SELL")
 
     slow_cache = load_slow_cache()
+    cached_profiles = slow_cache.get("merchant_profiles", {})
+    all_ads = buy_ads + sell_ads
+    updated_profiles = enrich_ads_with_profiles(all_ads, cached_profiles)
+
     if time.time() - slow_cache.get("ts", 0) >= SLOW_REFRESH_SECONDS or not slow_cache.get("fiat_rates"):
         alsoug_rate = fetch_alsoug() or float(slow_cache.get("alsoug_usd", 0.0))
         fiat_rates = fetch_fiat_rates() or slow_cache.get("fiat_rates", {})
-        save_slow_cache(alsoug_rate, fiat_rates)
+        save_slow_cache(alsoug_rate, fiat_rates, updated_profiles)
     else:
         alsoug_rate = float(slow_cache.get("alsoug_usd", 0.0))
         fiat_rates = slow_cache.get("fiat_rates", {})
+        if len(updated_profiles) != len(cached_profiles) or any(
+            updated_profiles.get(k, {}).get("ts") != cached_profiles.get(k, {}).get("ts")
+            for k in updated_profiles
+        ):
+            save_slow_cache(alsoug_rate, fiat_rates, updated_profiles)
         print("[*] Reusing cached slow sources (alsoug & fiat_rates).")
 
     all_merchants = buy_merchants.union(sell_merchants)
-    all_ads = buy_ads + sell_ads
 
     if buy_prices and sell_prices:
         ob_buy = compute_smart_order_book_stats(buy_ads, "BUY")
